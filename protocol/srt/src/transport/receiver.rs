@@ -1,12 +1,12 @@
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use xiu_core::media::RtpTimestampExtender;
 
 use crate::handshake::NegotiatedSession;
 use crate::packet::{
     compress_loss_seqs, AckControlInfo, AckStats, ControlPacket, ControlType, DataPacket,
-    LossRange, SeqNumber, SrtShakeFlags,
+    LossRange, MsgNumber, PacketLocation, SeqNumber, SrtShakeFlags,
 };
 
 const FULL_ACK_INTERVAL: Duration = Duration::from_millis(10);
@@ -26,9 +26,8 @@ enum RxSlot {
     },
     Occupied {
         seq: SeqNumber,
-        timestamp: u32,
+        pkt: DataPacket,
         delivery_time: Instant,
-        payload: Bytes,
     },
 }
 
@@ -46,6 +45,31 @@ struct SentAckEntry {
     ack_number: u32,
     ack_seq: SeqNumber,
     sent_at: Instant,
+}
+
+#[derive(Debug)]
+struct MessageAssembly {
+    message_number: MsgNumber,
+    timestamp: u32,
+    payload: BytesMut,
+}
+
+impl MessageAssembly {
+    fn new(message_number: MsgNumber, timestamp: u32, first_chunk_len: usize) -> Self {
+        Self {
+            message_number,
+            timestamp,
+            payload: BytesMut::with_capacity(first_chunk_len),
+        }
+    }
+
+    fn append(&mut self, payload: Bytes) {
+        self.payload.extend_from_slice(&payload);
+    }
+
+    fn into_message(self) -> (u32, Bytes) {
+        (self.timestamp, self.payload.freeze())
+    }
 }
 
 #[derive(Debug)]
@@ -111,6 +135,7 @@ impl RateEstimator {
 /// - Immediate gap `NAK` + periodic `max(20ms, RTT/2)` `NAK` reports
 /// - `10ms` / 64-packet Full `ACK` + `ACKACK` EWMA RTT estimation
 /// - TSBPD microsecond timestamp delivery & `TLPKTDROP` too-late packet skipping
+/// - SRT live message reassembly, with partial state discarded across packet loss
 #[derive(Debug)]
 pub struct LiveReceiver {
     peer_sockid: u32,
@@ -141,6 +166,7 @@ pub struct LiveReceiver {
     need_reack: bool,
     ack_history: [Option<SentAckEntry>; ACK_HISTORY_LEN],
     rates: RateEstimator,
+    active_message: Option<MessageAssembly>,
 
     dropped_pkts: u64,
     recovered_pkts: u64,
@@ -185,6 +211,7 @@ impl LiveReceiver {
             need_reack: false,
             ack_history: [None; ACK_HISTORY_LEN],
             rates: RateEstimator::default(),
+            active_message: None,
             dropped_pkts: 0,
             recovered_pkts: 0,
         }
@@ -301,9 +328,8 @@ impl LiveReceiver {
         let delivery_time = self.compute_delivery_time(now, pkt.timestamp, pkt.retransmitted);
         self.slots[idx] = RxSlot::Occupied {
             seq: pkt.seq_number,
-            timestamp: pkt.timestamp,
+            pkt,
             delivery_time,
-            payload: pkt.payload,
         };
 
         self.advance_contig_seq();
@@ -494,7 +520,7 @@ impl LiveReceiver {
         earliest
     }
 
-    /// Drains all buffered frames in sequence order upon graceful peer `Shutdown`.
+    /// Drains all buffered packets in sequence order upon graceful peer `Shutdown`.
     pub fn drain_on_shutdown(&mut self, out_data: &mut Vec<(u32, Bytes)>) {
         let Some(hi) = self.highest_seq else {
             return;
@@ -505,26 +531,10 @@ impl LiveReceiver {
     fn poll_delivery(&mut self, now: Instant, out_data: &mut Vec<(u32, Bytes)>) {
         loop {
             let cur_idx = self.slot_index(self.cursor_seq);
-            match &self.slots[cur_idx] {
+            let (delivery_time, seq) = match &self.slots[cur_idx] {
                 RxSlot::Occupied {
                     seq, delivery_time, ..
-                } if *seq == self.cursor_seq => {
-                    if now < *delivery_time {
-                        break;
-                    }
-                    let RxSlot::Occupied {
-                        timestamp, payload, ..
-                    } = std::mem::take(&mut self.slots[cur_idx])
-                    else {
-                        unreachable!()
-                    };
-                    out_data.push((timestamp, payload));
-                    self.cursor_seq += 1;
-                    if self.cursor_seq.offset_from(self.contig_seq) > 0 {
-                        self.contig_seq = self.cursor_seq;
-                        self.advance_contig_seq();
-                    }
-                }
+                } if *seq == self.cursor_seq => (*delivery_time, *seq),
                 _ => {
                     if !self.tlpktdrop {
                         break;
@@ -558,7 +568,21 @@ impl LiveReceiver {
                     } else {
                         break;
                     }
+                    continue;
                 }
+            };
+            if now < delivery_time {
+                break;
+            }
+
+            let RxSlot::Occupied { pkt, .. } = std::mem::take(&mut self.slots[cur_idx]) else {
+                unreachable!("verified occupied slot for sequence {seq}")
+            };
+            self.process_in_order_packet(pkt, out_data);
+            self.cursor_seq += 1;
+            if self.cursor_seq.offset_from(self.contig_seq) > 0 {
+                self.contig_seq = self.cursor_seq;
+                self.advance_contig_seq();
             }
         }
     }
@@ -567,15 +591,11 @@ impl LiveReceiver {
         while self.cursor_seq.offset_from(target_seq) < 0 {
             let idx = self.slot_index(self.cursor_seq);
             match std::mem::take(&mut self.slots[idx]) {
-                RxSlot::Occupied {
-                    seq,
-                    timestamp,
-                    payload,
-                    ..
-                } if seq == self.cursor_seq => {
-                    out_data.push((timestamp, payload));
+                RxSlot::Occupied { seq, pkt, .. } if seq == self.cursor_seq => {
+                    self.process_in_order_packet(pkt, out_data);
                 }
                 _ => {
+                    self.reset_message_assembly();
                     self.dropped_pkts = self.dropped_pkts.saturating_add(1);
                 }
             }
@@ -585,6 +605,42 @@ impl LiveReceiver {
             self.contig_seq = self.cursor_seq;
         }
         self.advance_contig_seq();
+    }
+
+    fn process_in_order_packet(&mut self, pkt: DataPacket, out_data: &mut Vec<(u32, Bytes)>) {
+        let is_first = pkt.message_loc.contains(PacketLocation::FIRST);
+        let is_last = pkt.message_loc.contains(PacketLocation::LAST);
+        let starts_new_message = is_first || pkt.message_loc == PacketLocation::ONLY;
+
+        match &self.active_message {
+            Some(active) if active.message_number != pkt.message_number => {
+                self.reset_message_assembly();
+            }
+            _ => {}
+        }
+
+        if starts_new_message {
+            self.active_message = Some(MessageAssembly::new(
+                pkt.message_number,
+                pkt.timestamp,
+                pkt.payload.len(),
+            ));
+        }
+
+        let Some(active) = self.active_message.as_mut() else {
+            return;
+        };
+        active.append(pkt.payload);
+
+        if is_last {
+            if let Some(assembly) = self.active_message.take() {
+                out_data.push(assembly.into_message());
+            }
+        }
+    }
+
+    fn reset_message_assembly(&mut self) {
+        self.active_message = None;
     }
 
     fn advance_contig_seq(&mut self) {

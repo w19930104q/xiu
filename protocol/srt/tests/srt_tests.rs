@@ -930,6 +930,287 @@ fn sans_io_live_arq_nak_recovery_rtt_tlpktdrop_and_dropreq() {
     );
 }
 
+#[test]
+fn partial_large_message_drop_does_not_corrupt_next_message() {
+    use std::time::{Duration, Instant};
+    use xsrt::transport::{LiveReceiver, LiveSender};
+
+    let t0 = Instant::now();
+    let peer_addr: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+    let tx_session = NegotiatedSession {
+        local_socket_id: 100,
+        peer_socket_id: 200,
+        peer_addr,
+        init_send_seq: SeqNumber::new_truncate(10),
+        init_recv_seq: SeqNumber::new_truncate(10),
+        max_packet_size: 1500,
+        max_flow_window: 256,
+        max_ts_payload_size: 100,
+        recv_latency_ms: 80,
+        send_latency_ms: 80,
+        peer_flags: SrtShakeFlags::LIVE_DEFAULT,
+        raw_stream_id: None,
+        stream_id: None,
+        crypto: None,
+    };
+    let mut rx_session = tx_session.clone();
+    rx_session.local_socket_id = 200;
+    rx_session.peer_socket_id = 100;
+
+    let mut sender = LiveSender::new(&tx_session);
+    let mut receiver = LiveReceiver::new(t0, &rx_session);
+    let mut tx_data = Vec::new();
+    let mut tx_ctrl = Vec::new();
+    let mut rx_ctrl = Vec::new();
+    let mut delivered = Vec::new();
+
+    let large_video = Bytes::from((0..377u16).map(|i| i as u8).collect::<Vec<_>>());
+    sender
+        .send_payload(t0, 0, large_video, &tx_session, &mut tx_data, &mut tx_ctrl)
+        .unwrap();
+    assert_eq!(tx_data.len(), 3);
+
+    let video_packets: Vec<DataPacket> = tx_data
+        .iter()
+        .map(|wire| DataPacket::parse(wire).unwrap())
+        .collect();
+    assert_eq!(video_packets[0].message_loc, PacketLocation::FIRST);
+    assert_eq!(video_packets[1].message_loc, PacketLocation::MIDDLE);
+    assert_eq!(video_packets[2].message_loc, PacketLocation::LAST);
+    assert_eq!(
+        video_packets[0].message_number,
+        video_packets[1].message_number
+    );
+    assert_eq!(
+        video_packets[1].message_number,
+        video_packets[2].message_number
+    );
+
+    let next_audio = Bytes::from_static(b"next-audio-message");
+    sender
+        .send_payload(
+            t0,
+            1_000,
+            next_audio.clone(),
+            &tx_session,
+            &mut tx_data,
+            &mut tx_ctrl,
+        )
+        .unwrap();
+    let audio_packet = DataPacket::parse(&tx_data[3]).unwrap();
+    assert_eq!(audio_packet.message_loc, PacketLocation::ONLY);
+    assert_ne!(audio_packet.message_number, video_packets[0].message_number);
+
+    // The middle fragment of the large video message is lost before the next audio message.
+    receiver.on_data_packet(
+        t0,
+        0,
+        video_packets[0].clone(),
+        &mut rx_ctrl,
+        &mut delivered,
+    );
+    receiver.on_data_packet(
+        t0,
+        0,
+        video_packets[2].clone(),
+        &mut rx_ctrl,
+        &mut delivered,
+    );
+    receiver.on_data_packet(t0, 1_000, audio_packet, &mut rx_ctrl, &mut delivered);
+    assert!(delivered.is_empty());
+
+    let loss = rx_ctrl
+        .iter()
+        .find_map(|ctrl| match &ctrl.control_type {
+            ControlType::Nak(ranges) => Some(ranges.clone()),
+            _ => None,
+        })
+        .expect("receiver should NAK the missing middle fragment");
+    sender.on_nak(1_000, &loss, &mut Vec::new(), &mut tx_ctrl);
+
+    let delivery_time = t0 + Duration::from_millis(120);
+    receiver.on_drop_req(
+        video_packets[1].seq_number,
+        video_packets[1].seq_number,
+        &mut delivered,
+    );
+    receiver.poll_timers(delivery_time, 120_000, &mut rx_ctrl, &mut delivered);
+
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].0, 1_000);
+    assert_eq!(delivered[0].1, next_audio);
+}
+
+#[test]
+fn tlpktdrop_clears_partial_message_before_next_complete_message() {
+    use std::time::{Duration, Instant};
+    use xsrt::transport::{LiveReceiver, LiveSender};
+
+    let t0 = Instant::now();
+    let peer_addr: SocketAddr = "127.0.0.1:9003".parse().unwrap();
+    let tx_session = NegotiatedSession {
+        local_socket_id: 100,
+        peer_socket_id: 200,
+        peer_addr,
+        init_send_seq: SeqNumber::new_truncate(70),
+        init_recv_seq: SeqNumber::new_truncate(70),
+        max_packet_size: 1500,
+        max_flow_window: 256,
+        max_ts_payload_size: 100,
+        recv_latency_ms: 80,
+        send_latency_ms: 80,
+        peer_flags: SrtShakeFlags::LIVE_DEFAULT,
+        raw_stream_id: None,
+        stream_id: None,
+        crypto: None,
+    };
+    let mut rx_session = tx_session.clone();
+    rx_session.local_socket_id = 200;
+    rx_session.peer_socket_id = 100;
+
+    let mut sender = LiveSender::new(&tx_session);
+    let mut receiver = LiveReceiver::new(t0, &rx_session);
+    let mut tx_data = Vec::new();
+    let mut tx_ctrl = Vec::new();
+    let mut rx_ctrl = Vec::new();
+    let mut delivered = Vec::new();
+
+    sender
+        .send_payload(
+            t0,
+            0,
+            Bytes::from((0..377u16).map(|i| i as u8).collect::<Vec<_>>()),
+            &tx_session,
+            &mut tx_data,
+            &mut tx_ctrl,
+        )
+        .unwrap();
+    let video_packets: Vec<DataPacket> = tx_data
+        .iter()
+        .map(|wire| DataPacket::parse(wire).unwrap())
+        .collect();
+    receiver.on_data_packet(
+        t0,
+        0,
+        video_packets[0].clone(),
+        &mut rx_ctrl,
+        &mut delivered,
+    );
+
+    let next_audio = Bytes::from_static(b"clean-audio-after-tlpktdrop");
+    sender
+        .send_payload(
+            t0,
+            1_000,
+            next_audio.clone(),
+            &tx_session,
+            &mut tx_data,
+            &mut tx_ctrl,
+        )
+        .unwrap();
+    let audio_packet = DataPacket::parse(tx_data.last().unwrap()).unwrap();
+    receiver.on_data_packet(t0, 1_000, audio_packet, &mut rx_ctrl, &mut delivered);
+    assert!(delivered.is_empty());
+
+    receiver.poll_timers(
+        t0 + Duration::from_millis(120),
+        120_000,
+        &mut rx_ctrl,
+        &mut delivered,
+    );
+
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].0, 1_000);
+    assert_eq!(delivered[0].1, next_audio);
+    assert!(receiver.dropped_packets() >= 1);
+}
+
+#[test]
+fn retransmitted_large_message_is_reassembled_without_boundary_change() {
+    use std::time::{Duration, Instant};
+    use xsrt::transport::{LiveReceiver, LiveSender};
+
+    let t0 = Instant::now();
+    let peer_addr: SocketAddr = "127.0.0.1:9002".parse().unwrap();
+    let tx_session = NegotiatedSession {
+        local_socket_id: 100,
+        peer_socket_id: 200,
+        peer_addr,
+        init_send_seq: SeqNumber::new_truncate(40),
+        init_recv_seq: SeqNumber::new_truncate(40),
+        max_packet_size: 1500,
+        max_flow_window: 256,
+        max_ts_payload_size: 100,
+        recv_latency_ms: 80,
+        send_latency_ms: 80,
+        peer_flags: SrtShakeFlags::LIVE_DEFAULT,
+        raw_stream_id: None,
+        stream_id: None,
+        crypto: None,
+    };
+    let mut rx_session = tx_session.clone();
+    rx_session.local_socket_id = 200;
+    rx_session.peer_socket_id = 100;
+
+    let mut sender = LiveSender::new(&tx_session);
+    let mut receiver = LiveReceiver::new(t0, &rx_session);
+    let mut tx_data = Vec::new();
+    let mut tx_ctrl = Vec::new();
+    let mut rx_ctrl = Vec::new();
+    let mut delivered = Vec::new();
+
+    let large_video = Bytes::from((0..377u16).map(|i| i as u8).collect::<Vec<_>>());
+    sender
+        .send_payload(
+            t0,
+            0,
+            large_video.clone(),
+            &tx_session,
+            &mut tx_data,
+            &mut tx_ctrl,
+        )
+        .unwrap();
+    assert_eq!(tx_data.len(), 3);
+
+    let mut packets: Vec<DataPacket> = tx_data
+        .iter()
+        .map(|wire| DataPacket::parse(wire).unwrap())
+        .collect();
+    assert_eq!(packets[0].message_loc, PacketLocation::FIRST);
+    assert_eq!(packets[1].message_loc, PacketLocation::MIDDLE);
+    assert_eq!(packets[2].message_loc, PacketLocation::LAST);
+
+    receiver.on_data_packet(t0, 0, packets.remove(0), &mut rx_ctrl, &mut delivered);
+    receiver.on_data_packet(t0, 0, packets.remove(1), &mut rx_ctrl, &mut delivered);
+    assert!(delivered.is_empty());
+
+    let nak_ranges = rx_ctrl
+        .drain(..)
+        .find_map(|ctrl| match ctrl.control_type {
+            ControlType::Nak(ranges) => Some(ranges),
+            _ => None,
+        })
+        .expect("missing LAST fragment should produce NAK");
+    let mut retransmitted = Vec::new();
+    sender.on_nak(0, &nak_ranges, &mut retransmitted, &mut tx_ctrl);
+    assert_eq!(retransmitted.len(), 1);
+    let last_packet = DataPacket::parse(&retransmitted[0]).unwrap();
+    assert!(last_packet.retransmitted);
+
+    receiver.on_data_packet(t0, 0, last_packet, &mut rx_ctrl, &mut delivered);
+    receiver.poll_timers(
+        t0 + Duration::from_millis(120),
+        120_000,
+        &mut rx_ctrl,
+        &mut delivered,
+    );
+
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].0, 0);
+    assert_eq!(delivered[0].1, large_video);
+    assert_eq!(receiver.dropped_packets(), 0);
+}
+
 // ============================================================================
 // 7. Window 3: UDP Lossy Proxy, AES-256 H.265 E2E, Auth, Kick & HTTP-FLV Gate
 // ============================================================================

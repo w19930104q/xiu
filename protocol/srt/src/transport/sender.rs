@@ -18,7 +18,7 @@ struct SentEntry {
 }
 
 /// Sans-IO SRT Live Sender state machine:
-/// - `<= 1316B` (`max_ts_payload_size`) live message slicing (`PacketLocation::ONLY`)
+/// - Large live messages are sliced at `max_ts_payload_size` with shared SRT message metadata
 /// - Power-of-two circular retransmission ring (default `8192` packets)
 /// - Immediate `NAK` retransmission (`retransmitted = 1`)
 /// - `ACK` sliding window release + `ACKACK` echo
@@ -118,25 +118,37 @@ impl LiveSender {
 
         self.evict_expired(now, ts_us, false, out_ctrl);
 
+        let message_number = self.next_msg_num.increment_nonzero();
+        let total_chunks = payload.len().div_ceil(self.max_payload_size);
         let mut offset = 0usize;
+        let mut chunk_index = 0usize;
         while offset < payload.len() {
             let end = (offset + self.max_payload_size).min(payload.len());
             let chunk = payload.slice(offset..end);
             offset = end;
+            chunk_index += 1;
 
             if self.in_flight() >= self.capacity {
                 self.evict_expired(now, ts_us, true, out_ctrl);
             }
 
             let seq = self.next_seq.increment();
-            let msg_num = self.next_msg_num.increment_nonzero();
+            let message_loc = if total_chunks == 1 {
+                PacketLocation::ONLY
+            } else if chunk_index == 1 {
+                PacketLocation::FIRST
+            } else if chunk_index == total_chunks {
+                PacketLocation::LAST
+            } else {
+                PacketLocation::MIDDLE
+            };
             let mut pkt = DataPacket {
                 seq_number: seq,
-                message_loc: PacketLocation::ONLY,
+                message_loc,
                 in_order: false,
                 encryption: DataEncryption::None,
                 retransmitted: false,
-                message_number: msg_num,
+                message_number,
                 timestamp: ts_us,
                 dest_sockid: self.peer_sockid,
                 payload: chunk,
